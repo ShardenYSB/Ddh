@@ -15,7 +15,7 @@ import re
 from html import escape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit, urljoin, parse_qs, urlencode
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import List, Dict, Any
 
@@ -27,12 +27,13 @@ logging.basicConfig(
 logger = logging.getLogger("SessionChecker")
 
 # ----------------- КОНФИГУРАЦИЯ ПО УМОЛЧАНИЮ -----------------
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8697905230:AAF5zYNZLwvhDBnpDKXFjB7FhQfuD1d434k")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DEFAULT_API_ID = int(os.getenv("API_ID", "34910343"))
 DEFAULT_API_HASH = os.getenv("API_HASH", "d20860d195501ba0993b794f952b1ef1")
 MAX_SESSIONS_PER_BATCH = 50_000
 CONCURRENCY_LIMIT = 8
 REQUEST_TIMEOUT_SECONDS = 25
+GIFTS_TIMEOUT_SECONDS = 120
 DISCONNECT_TIMEOUT_SECONDS = 5
 PROGRESS_TIMEOUT_SECONDS = 5
 BOT_API_URL = os.getenv("BOT_API_URL", "").rstrip("/")
@@ -44,13 +45,17 @@ FILE_TRANSFER_TIMEOUT_SECONDS = 1800
 try:
     from telethon import TelegramClient
     from telethon.tl.functions.account import GetAuthorizationsRequest
+    from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+    from telethon.tl.functions.help import GetAppConfigRequest
+    from telethon.tl.types import InputPeerSelf, StarGift, StarGiftUnique, JsonObject
     from telethon.errors import (
         AuthKeyUnregisteredError,
         UserDeactivatedError,
         UserDeactivatedBanError,
         SessionPasswordNeededError,
         SessionRevokedError,
-        FloodWaitError
+        FloodWaitError,
+        FrozenMethodInvalidError
     )
 except ImportError:
     TelegramClient = None
@@ -97,7 +102,16 @@ class SessionCheckerEngine:
             "first_name": None,
             "total_sessions_count": 0,
             "other_sessions_count": 0,
-            "authorizations": []
+            "authorizations": [],
+            "gifts": [],
+            "gifts_count": None,
+            "regular_gifts_count": None,
+            "nft_gifts_count": None,
+            "gifts_error": None,
+            "is_frozen": None,
+            "freeze_error": None,
+            "last_other_activity": None,
+            "inactive_7_days": None,
         }
 
         if not session_file.is_file():
@@ -166,8 +180,54 @@ class SessionCheckerEngine:
                         key=lambda x: (not x["is_current"], -(x["raw_date_active"].timestamp() if x["raw_date_active"] else 0))
                     )
                     result["authorizations"] = auth_records
+                    other_auths = [auth for auth in auth_records if not auth["is_current"]]
+                    if other_auths and all(auth["raw_date_active"] for auth in other_auths):
+                        dates = [auth["raw_date_active"].replace(tzinfo=timezone.utc)
+                                 if auth["raw_date_active"].tzinfo is None else auth["raw_date_active"]
+                                 for auth in other_auths]
+                        latest = max(dates).astimezone(timezone.utc)
+                        result["last_other_activity"] = latest.strftime("%Y-%m-%d %H:%M:%S UTC")
+                        result["inactive_7_days"] = datetime.now(timezone.utc) - latest > timedelta(days=7)
                     result["is_valid"] = True
                     result["status"] = "Active / Valid"
+                    try:
+                        gifts = await asyncio.wait_for(
+                            self.get_gifts(client), timeout=GIFTS_TIMEOUT_SECONDS
+                        )
+                        result["gifts"] = gifts
+                        result["gifts_count"] = len(gifts)
+                        result["nft_gifts_count"] = sum(gift["is_unique"] for gift in gifts)
+                        result["regular_gifts_count"] = len(gifts) - result["nft_gifts_count"]
+                    except asyncio.TimeoutError:
+                        result["gifts_error"] = "Telegram не ответил вовремя при проверке подарков"
+                    except FloodWaitError as e:
+                        result["gifts_error"] = f"Лимит запросов Telegram, ожидание {e.seconds} сек."
+                    except FrozenMethodInvalidError as e:
+                        result["is_frozen"] = True
+                        result["status"] = "Frozen"
+                        result["gifts_error"] = str(e)
+                    except Exception as e:
+                        result["gifts_error"] = f"{type(e).__name__}: {e}"
+
+                    try:
+                        response = await asyncio.wait_for(
+                            client(GetAppConfigRequest(hash=0)), timeout=REQUEST_TIMEOUT_SECONDS
+                        )
+                        if not isinstance(response.config, JsonObject):
+                            raise ValueError("Telegram вернул неизвестный формат конфигурации")
+                        config = {entry.key: getattr(entry.value, "value", None)
+                                  for entry in response.config.value}
+                        frozen = any(isinstance(config.get(key), (int, float)) and config[key] > 0
+                                     for key in ("freeze_since_date", "freeze_until_date"))
+                        # A confirmed FROZEN_METHOD_INVALID must not be overwritten by config.
+                        result["is_frozen"] = result["is_frozen"] is True or frozen
+                        if result["is_frozen"]:
+                            result["status"] = "Frozen"
+                    except FrozenMethodInvalidError:
+                        result["is_frozen"] = True
+                        result["status"] = "Frozen"
+                    except Exception as e:
+                        result["freeze_error"] = f"{type(e).__name__}: {e}"
 
                 except asyncio.TimeoutError:
                     result["status"] = "Timeout"
@@ -175,6 +235,10 @@ class SessionCheckerEngine:
                 except (AuthKeyUnregisteredError, SessionRevokedError):
                     result["status"] = "Dead / Revoked"
                     result["error_message"] = "Ключ авторизации недействителен (сессия удалена)"
+                except FrozenMethodInvalidError as e:
+                    result["is_frozen"] = True
+                    result["status"] = "Frozen"
+                    result["error_message"] = str(e)
                 except (UserDeactivatedError, UserDeactivatedBanError):
                     result["status"] = "Banned / Deactivated"
                     result["error_message"] = "Аккаунт заблокирован или удален Telegram"
@@ -199,6 +263,37 @@ class SessionCheckerEngine:
             result["error_message"] = f"{type(e).__name__}: {str(e)}"
         return result
 
+    async def get_gifts(self, client) -> List[Dict[str, Any]]:
+        gifts = []
+        offset = ""
+        seen_offsets = set()
+        while True:
+            if offset in seen_offsets:
+                raise ValueError("Telegram повторил страницу подарков; проверка не завершена")
+            seen_offsets.add(offset)
+            page = await asyncio.wait_for(
+                client(GetSavedStarGiftsRequest(peer=InputPeerSelf(), offset=offset, limit=100)),
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            for saved in page.gifts:
+                gift = saved.gift
+                if not isinstance(gift, (StarGift, StarGiftUnique)):
+                    raise ValueError("Telegram вернул неизвестный тип подарка")
+                is_unique = isinstance(gift, StarGiftUnique)
+                slug = gift.slug if is_unique else None
+                gifts.append({
+                    "id": str(gift.id),
+                    "title": getattr(gift, "title", None) or f"Подарок {gift.id}",
+                    "is_unique": is_unique,
+                    "number": gift.num if is_unique else None,
+                    "url": f"https://t.me/nft/{slug}" if slug else None,
+                    "hidden": bool(saved.unsaved),
+                    "date": saved.date.strftime("%Y-%m-%d %H:%M:%S UTC") if saved.date else None,
+                })
+            offset = page.next_offset
+            if not offset:
+                return gifts
+
     async def check_multiple_sessions(self, session_files: List[str], progress_callback=None) -> List[Dict[str, Any]]:
         tasks = []
         total = len(session_files)
@@ -222,6 +317,62 @@ class SessionCheckerEngine:
         return results
 
 
+def format_gift_summary(data: Dict[str, Any]) -> str:
+    if data.get("gifts_count") is None:
+        return f"🎁 Подарки: не проверены — {data.get('gifts_error') or 'проверка недоступна'}"
+    return (
+        f"🎁 Подарки: {data['gifts_count']} "
+        f"(обычных: {data['regular_gifts_count']}, коллекционных NFT: {data['nft_gifts_count']})"
+    )
+
+
+def format_activity_summary(data):
+    inactive = data.get("inactive_7_days")
+    activity = ("неизвестна (нет других устройств или даты)" if inactive is None else
+                f"{data['last_other_activity']} — " +
+                ("неактивны больше 7 дней" if inactive else "есть активность за последние 7 дней"))
+    frozen = data.get("is_frozen")
+    freeze_status = "да" if frozen is True else "нет" if frozen is False else "не проверена"
+    error = f" — {data['freeze_error']}" if data.get("freeze_error") else ""
+    return f"🕒 Другие устройства: {activity}\n❄️ Заморозка: {freeze_status}{error}"
+
+
+ARCHIVE_LABELS = {
+    "single_sessions": "🟢 Сессии с 1 подключением",
+    "multi_sessions": "⚠️ Сессии с несколькими подключениями",
+    "inactive_7_days": "🕒 Другие устройства неактивны больше 7 дней",
+    "frozen_sessions": "❄️ Замороженные аккаунты",
+}
+
+
+def session_category(result):
+    if result.get("is_frozen") is True:
+        return "frozen_sessions"
+    if not result["is_valid"]:
+        return None
+    if result.get("inactive_7_days") is True:
+        return "inactive_7_days"
+    return "single_sessions" if result["total_sessions_count"] == 1 else "multi_sessions"
+
+
+def create_session_archives(results, session_files, output_dir):
+    groups = {key: [] for key in ARCHIVE_LABELS}
+    for index, (result, filename) in enumerate(zip(results, session_files), start=1):
+        category = session_category(result)
+        if category and Path(filename).exists():
+            groups[category].append((index, Path(filename)))
+    archives = []
+    for category, files in groups.items():
+        if not files:
+            continue
+        path = Path(output_dir) / f"{category}.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for index, source in files:
+                archive.write(source, arcname=f"{index}_{source.name}")
+        archives.append((category, path, len(files)))
+    return archives
+
+
 def format_single_result_text(data: Dict[str, Any]) -> str:
     # Escape values from filenames, Telegram profiles and exception messages.
     data = {key: escape(str(value)) if isinstance(value, str) else value
@@ -234,7 +385,8 @@ def format_single_result_text(data: Dict[str, Any]) -> str:
         return (
             f"❌ <b>Файл:</b> <code>{data['file_name']}</code>\n"
             f"<b>Статус:</b> <code>{data['status']}</code>\n"
-            f"<b>Причина:</b> {data['error_message'] or 'Ошибка подключения'}"
+            f"<b>Причина:</b> {data['error_message'] or 'Ошибка подключения'}\n"
+            f"{format_activity_summary(data)}"
         )
 
     lines = [
@@ -243,9 +395,19 @@ def format_single_result_text(data: Dict[str, Any]) -> str:
         f"📞 <b>Телефон:</b> <code>{data['phone']}</code> | <b>ID:</b> <code>{data['user_id']}</code>",
         f"📊 <b>Всего сессий на аккаунте:</b> <b>{data['total_sessions_count']}</b> "
         f"(включая эту: 1, сторонних: {data['other_sessions_count']})",
-        "",
-        "<b>Список авторизованных сессий:</b>"
+        format_gift_summary(data),
+        format_activity_summary(data),
     ]
+    for gift in data.get("gifts", []):
+        title = escape(gift["title"])
+        kind = "Коллекционный NFT" if gift["is_unique"] else "Обычный"
+        if gift["number"] is not None:
+            title += f" #{gift['number']}"
+        if gift["url"]:
+            title = f'<a href="{escape(gift["url"])}">{title}</a>'
+        hidden = " (скрыт из профиля)" if gift["hidden"] else ""
+        lines.append(f"• {kind}: {title}{hidden}")
+    lines.extend(["", "<b>Список авторизованных сессий:</b>"])
     for idx, auth in enumerate(data["authorizations"], start=1):
         flag = "🟢 [ТЕКУЩАЯ СЕССИЯ]" if auth["is_current"] else "⚪ [ДРУГАЯ СЕССИЯ]"
         lines.append(
@@ -262,6 +424,7 @@ def format_single_result_text(data: Dict[str, Any]) -> str:
 def generate_excel_report(results: List[Dict[str, Any]], output_filepath: str):
     accounts_rows = []
     sessions_rows = []
+    gifts_rows = []
     for res in results:
         accounts_rows.append({
             "Файл": res["file_name"],
@@ -273,7 +436,16 @@ def generate_excel_report(results: List[Dict[str, Any]], output_filepath: str):
             "User ID": res["user_id"],
             "Всего сессий на аккаунте": res["total_sessions_count"],
             "Сторонних сессий": res["other_sessions_count"],
-            "Ошибка/Детали": res["error_message"]
+            "Ошибка/Детали": res["error_message"],
+            "Подарки проверены": "Да" if res.get("gifts_count") is not None else "Нет",
+            "Всего подарков": res.get("gifts_count"),
+            "Обычных подарков": res.get("regular_gifts_count"),
+            "Коллекционных NFT-подарков": res.get("nft_gifts_count"),
+            "Ошибка проверки подарков": res.get("gifts_error"),
+            "Заморожен": {True: "Да", False: "Нет", None: "Не проверено"}[res.get("is_frozen")],
+            "Ошибка проверки заморозки": res.get("freeze_error"),
+            "Последняя активность других устройств": res.get("last_other_activity"),
+            "Другие устройства неактивны >7 дней": {True: "Да", False: "Нет", None: "Неизвестно"}[res.get("inactive_7_days")],
         })
         if res["is_valid"]:
             for auth in res["authorizations"]:
@@ -293,6 +465,18 @@ def generate_excel_report(results: List[Dict[str, Any]], output_filepath: str):
                     "Дата создания": auth["date_created"],
                     "Последняя активность (в сети)": auth["date_active"]
                 })
+            for gift in res.get("gifts", []):
+                gifts_rows.append({
+                    "Файл аккаунта": res["file_name"],
+                    "User ID": res["user_id"],
+                    "Тип": "Коллекционный NFT" if gift["is_unique"] else "Обычный",
+                    "ID подарка": gift["id"],
+                    "Название": gift["title"],
+                    "Номер": gift["number"],
+                    "Ссылка": gift["url"],
+                    "Скрыт из профиля": "Да" if gift["hidden"] else "Нет",
+                    "Дата получения": gift["date"],
+                })
 
     df_accounts = pd.DataFrame(accounts_rows)
     df_sessions = pd.DataFrame(sessions_rows)
@@ -302,6 +486,10 @@ def generate_excel_report(results: List[Dict[str, Any]], output_filepath: str):
             df_sessions.to_excel(writer, sheet_name="Активные сессии", index=False)
         else:
             pd.DataFrame([{"Инфо": "Нет валидных активных сессий"}]).to_excel(writer, sheet_name="Активные сессии", index=False)
+        pd.DataFrame(gifts_rows, columns=[
+            "Файл аккаунта", "User ID", "Тип", "ID подарка", "Название",
+            "Номер", "Ссылка", "Скрыт из профиля", "Дата получения",
+        ]).to_excel(writer, sheet_name="Подарки", index=False)
 
 
 def google_drive_download_url(link):
@@ -414,7 +602,9 @@ def create_bot_app():
             "1. Заходить в сессию и определять, живой ли аккаунт.\n"
             "2. Показывать общее количество сессий на аккаунте.\n"
             "3. Показывать активность каждой сессии (устройство, IP, время в сети).\n"
-            "4. Разделять и присылать архивы: чистые (1 сессия) и подозрительные (>1 сессии).\n\n"
+            "4. Разделять и присылать архивы: чистые (1 сессия) и подозрительные (>1 сессии).\n"
+            "5. Проверять обычные и коллекционные NFT-подарки Telegram (только чтение).\n"
+            "6. Отдельные ZIP: неактивные другие устройства (>7 дней) и замороженные аккаунты.\n\n"
             "Отправьте мне <code>.session</code> файл или <code>.zip</code> архив!\n"
             + ("📦 Максимальный размер файла: 300 МБ." if BOT_API_URL else
                "📦 Максимальный размер вложения: 20 МБ.")
@@ -502,28 +692,10 @@ def create_bot_app():
             await status_msg.edit_text(f"🚀 Начинаю проверку {total_count} сессий...", parse_mode="HTML")
             results = await engine.check_multiple_sessions(session_files, progress_callback=progress)
 
-            # Папки для сортировки файлов
-            single_session_dir = work_dir / "single_session"
-            multi_session_dir = work_dir / "multi_sessions"
-            single_session_dir.mkdir(exist_ok=True)
-            multi_session_dir.mkdir(exist_ok=True)
-
-            single_count = 0
-            multi_count = 0
-
-            # Распределение исходных .session файлов по папкам
-            for index, (res, s_path) in enumerate(zip(results, session_files), start=1):
-                source_file = Path(s_path)
-                if not source_file.exists():
-                    continue
-
-                if res["is_valid"]:
-                    if res["total_sessions_count"] == 1:
-                        shutil.copy2(source_file, single_session_dir / f"{index}_{source_file.name}")
-                        single_count += 1
-                    else:
-                        shutil.copy2(source_file, multi_session_dir / f"{index}_{source_file.name}")
-                        multi_count += 1
+            archives = create_session_archives(results, session_files, work_dir)
+            counts = {category: count for category, _, count in archives}
+            single_count = counts.get("single_sessions", 0)
+            multi_count = counts.get("multi_sessions", 0)
 
             if total_count == 1:
                 text = format_single_result_text(results[0])
@@ -536,13 +708,23 @@ def create_bot_app():
             else:
                 valid_count = sum(1 for r in results if r["is_valid"])
                 invalid_count = total_count - valid_count
+                gifts_checked = sum(r.get("gifts_count") is not None for r in results)
+                regular_gifts = sum(r.get("regular_gifts_count") or 0 for r in results)
+                nft_gifts = sum(r.get("nft_gifts_count") or 0 for r in results)
                 summary_text = (
                     f"✅ <b>Проверка завершена!</b>\n\n"
                     f"📦 Всего проверено файлов: <b>{total_count}</b>\n"
                     f"🟢 Живых / Валидных: <b>{valid_count}</b>\n"
                     f"🔴 Невалидных / Ошибок: <b>{invalid_count}</b>\n\n"
                     f"🔒 <b>Только 1 сессия (чистые):</b> <b>{single_count}</b> шт.\n"
-                    f"⚠️ <b>Много сессий (>1):</b> <b>{multi_count}</b> шт."
+                    f"⚠️ <b>Много сессий (>1):</b> <b>{multi_count}</b> шт.\n\n"
+                    f"🕒 Другие устройства неактивны >7 дней: <b>{counts.get('inactive_7_days', 0)}</b>\n"
+                    f"❄️ Замороженных: <b>{counts.get('frozen_sessions', 0)}</b>\n"
+                    f"Заморозка не проверена: <b>{sum(r.get('is_frozen') is None for r in results)}</b>\n"
+                    f"🎁 Обычных подарков: <b>{regular_gifts}</b>\n"
+                    f"💎 Коллекционных NFT-подарков: <b>{nft_gifts}</b>\n"
+                    f"Подарки проверены у <b>{gifts_checked}/{valid_count}</b> валидных файлов сессий.\n"
+                    "Если один аккаунт загружен несколько раз, его подарки учитываются повторно."
                 )
                 await status_msg.edit_text(summary_text, parse_mode="HTML")
 
@@ -554,27 +736,10 @@ def create_bot_app():
                         caption=f"📑 Excel-отчет ({total_count} сессий)"
                     )
 
-            # Отправка архива с 1 сессией
-            if single_count > 0:
-                zip_single_path = work_dir / "single_sessions.zip"
-                with zipfile.ZipFile(zip_single_path, "w", zipfile.ZIP_DEFLATED) as z:
-                    for f in single_session_dir.glob("*.session"):
-                        z.write(f, arcname=f.name)
+            for category, archive_path, count in archives:
                 await message.reply_document(
-                    FSInputFile(str(zip_single_path), filename="single_sessions.zip"),
-                    caption=f"🟢 <b>Сессии с 1 подключением</b> ({single_count} шт.)",
-                    parse_mode="HTML"
-                )
-
-            # Отправка архива с несколькими сессиями
-            if multi_count > 0:
-                zip_multi_path = work_dir / "multi_sessions.zip"
-                with zipfile.ZipFile(zip_multi_path, "w", zipfile.ZIP_DEFLATED) as z:
-                    for f in multi_session_dir.glob("*.session"):
-                        z.write(f, arcname=f.name)
-                await message.reply_document(
-                    FSInputFile(str(zip_multi_path), filename="multi_sessions.zip"),
-                    caption=f"⚠️ <b>Сессии с несколькими подключениями</b> ({multi_count} шт.)",
+                    FSInputFile(str(archive_path), filename=archive_path.name),
+                    caption=f"{ARCHIVE_LABELS[category]} ({count} шт.)",
                     parse_mode="HTML"
                 )
 
@@ -619,9 +784,15 @@ async def _run_cli(args, workspace):
     print("\n" + "=" * 50)
     for r in results:
         print(f"\nФайл: {r['file_name']} | Статус: {r['status']}")
+        print(f" {format_activity_summary(r)}")
         if r['is_valid']:
             print(f" Аккаунт: {r['first_name']} ({r['username']}) {r['phone']} [ID: {r['user_id']}]")
             print(f" Всего сессий: {r['total_sessions_count']} (текущая: 1, сторонних: {r['other_sessions_count']})")
+            print(f" {format_gift_summary(r)}")
+            for gift in r.get("gifts", []):
+                number = f" #{gift['number']}" if gift["number"] is not None else ""
+                kind = "Коллекционный NFT" if gift["is_unique"] else "Обычный"
+                print(f"  {kind}: {gift['title']}{number} {gift['url'] or ''}")
         else:
             print(f" Ошибка: {r['error_message']}")
     print("=" * 50)
@@ -629,6 +800,10 @@ async def _run_cli(args, workspace):
     if args.output and pd is not None:
         generate_excel_report(results, args.output)
         print(f"\n📑 Отчет сохранен в файл: {args.output}")
+
+    output_dir = Path(args.output).resolve().parent if args.output else Path.cwd()
+    for category, path, count in create_session_archives(results, session_files, output_dir):
+        print(f"📦 {ARCHIVE_LABELS[category]}: {path} ({count} шт.)")
 
     if temp_dir:
         shutil.rmtree(temp_dir, ignore_errors=True)
