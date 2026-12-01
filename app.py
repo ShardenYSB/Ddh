@@ -11,7 +11,10 @@ import asyncio
 import logging
 import argparse
 import tempfile
+import re
 from html import escape
+from html.parser import HTMLParser
+from urllib.parse import urlsplit, urljoin, parse_qs, urlencode
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any
@@ -301,6 +304,95 @@ def generate_excel_report(results: List[Dict[str, Any]], output_filepath: str):
             pd.DataFrame([{"Инфо": "Нет валидных активных сессий"}]).to_excel(writer, sheet_name="Активные сессии", index=False)
 
 
+def google_drive_download_url(link):
+    parts = urlsplit(link.strip())
+    if (parts.scheme != "https" or parts.hostname != "drive.google.com"
+            or parts.username or parts.password or parts.port not in (None, 443)):
+        raise ValueError("Отправьте публичную HTTPS-ссылку на файл Google Диска.")
+    match = re.fullmatch(r"/file/d/([A-Za-z0-9_-]+)(?:/view|/edit|/preview)?/?", parts.path)
+    query = parse_qs(parts.query)
+    file_id = match.group(1) if match else query.get("id", [""])[0]
+    if not match and parts.path not in ("/open", "/uc"):
+        file_id = ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", file_id):
+        raise ValueError("Нужна ссылка на отдельный файл, а не папку Google Диска.")
+    params = {"id": file_id, "export": "download"}
+    if "resourcekey" in query:
+        params["resourcekey"] = query["resourcekey"][0]
+    return "https://drive.usercontent.google.com/download?" + urlencode(params)
+
+
+class DriveConfirmationParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_form = False
+        self.params = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self.in_form = attrs.get("action") == "https://drive.usercontent.google.com/download"
+        elif tag == "input" and self.in_form and attrs.get("type") == "hidden" and attrs.get("name"):
+            self.params[attrs["name"]] = attrs.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_form = False
+
+
+async def download_google_drive(link, work_dir):
+    import aiohttp
+
+    url = google_drive_download_url(link)
+    timeout = aiohttp.ClientTimeout(total=FILE_TRANSFER_TIMEOUT_SECONDS, sock_read=60)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for _ in range(6):
+            parts = urlsplit(url)
+            # Only Google download hosts may be contacted, including on redirects.
+            if (parts.scheme != "https" or parts.username or parts.password
+                    or parts.port not in (None, 443)
+                    or parts.hostname not in ("drive.google.com", "drive.usercontent.google.com")):
+                raise ValueError("Google Диск перенаправил загрузку на неподдерживаемый адрес.")
+            async with session.get(url, allow_redirects=False) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    url = urljoin(url, response.headers.get("Location", ""))
+                    continue
+                if response.status != 200:
+                    raise ValueError("Google Диск не отдал файл. Проверьте публичный доступ и квоту скачивания.")
+                if response.content_type == "text/html":
+                    parser = DriveConfirmationParser()
+                    html = bytearray()
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        html.extend(chunk)
+                        if len(html) > 256 * 1024:
+                            raise ValueError("Слишком большая страница ответа Google Диска.")
+                    parser.feed(html.decode("utf-8", errors="replace"))
+                    if not parser.params.get("id") or not parser.params.get("confirm"):
+                        raise ValueError("Нет доступа к файлу или превышена квота Google Диска. Включите доступ всем по ссылке.")
+                    url = "https://drive.usercontent.google.com/download?" + urlencode(parser.params)
+                    continue
+                disposition = response.content_disposition
+                file_name = Path(((disposition.filename if disposition else None) or "").replace("\\", "/")).name
+                if not file_name.endswith((".zip", ".session")):
+                    raise ValueError("На Google Диске должен быть файл .zip или .session.")
+                if response.content_length is not None and response.content_length > MAX_FILE_SIZE:
+                    raise ValueError("Файл слишком большой. Максимальный размер: 300 МБ.")
+                destination = work_dir / file_name
+                size = 0
+                try:
+                    with destination.open("wb") as output:
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            size += len(chunk)
+                            if size > MAX_FILE_SIZE:
+                                raise ValueError("Файл слишком большой. Максимальный размер: 300 МБ.")
+                            output.write(chunk)
+                except BaseException:
+                    destination.unlink(missing_ok=True)
+                    raise
+                return destination
+    raise ValueError("Google Диск не отдал файл после перенаправлений и подтверждения загрузки.")
+
+
 def create_bot_app():
     if Bot is None:
         raise RuntimeError("Aiogram 3 не установлен! Запустите: pip install aiogram")
@@ -325,7 +417,8 @@ def create_bot_app():
             "4. Разделять и присылать архивы: чистые (1 сессия) и подозрительные (>1 сессии).\n\n"
             "Отправьте мне <code>.session</code> файл или <code>.zip</code> архив!\n"
             + ("📦 Максимальный размер файла: 300 МБ." if BOT_API_URL else
-               "📦 Максимальный размер файла: 20 МБ (для 300 МБ нужен локальный Bot API)."),
+               "📦 Максимальный размер вложения: 20 МБ.")
+            + "\n🔗 Или отправьте публичную ссылку Google Диска на .zip/.session до 300 МБ.",
             parse_mode="HTML"
         )
 
@@ -346,21 +439,43 @@ def create_bot_app():
         if not BOT_API_URL and doc.file_size > CLOUD_MAX_FILE_SIZE:
             await message.reply(
                 "❌ Облачный Telegram Bot API скачивает файлы только до 20 МБ. "
-                "Для файлов до 300 МБ администратору нужно настроить локальный Bot API (BOT_API_URL)."
+                "Отправьте публичную ссылку Google Диска на файл до 300 МБ "
+                "или настройте локальный Bot API (BOT_API_URL)."
             )
             return
 
+        async def download(work_dir):
+            download_path = work_dir / file_name
+            await bot.download(doc, destination=download_path, timeout=FILE_TRANSFER_TIMEOUT_SECONDS)
+            return download_path
+
+        await process_upload(message, download)
+
+    @dp.message(F.text)
+    async def handle_drive_link(message: types.Message):
+        link = message.text.strip()
+        try:
+            google_drive_download_url(link)
+        except ValueError as error:
+            await message.reply(str(error))
+            return
+
+        async def download(work_dir):
+            return await download_google_drive(link, work_dir)
+
+        await process_upload(message, download)
+
+    async def process_upload(message, download):
         status_msg = await message.reply("⏳ Загружаю файл...")
         work_dir = Path(tempfile.mkdtemp(prefix="session_checker_"))
 
         try:
-            download_path = work_dir / file_name
-            await bot.download(doc, destination=download_path, timeout=FILE_TRANSFER_TIMEOUT_SECONDS)
+            download_path = await download(work_dir)
             if download_path.stat().st_size > MAX_FILE_SIZE:
                 await status_msg.edit_text("❌ Файл слишком большой. Максимальный размер: 300 МБ.")
                 return
 
-            if file_name.endswith(".zip"):
+            if download_path.suffix == ".zip":
                 with zipfile.ZipFile(download_path, 'r') as z:
                     z.extractall(work_dir)
                 all_sessions = list(work_dir.rglob("*.session"))
