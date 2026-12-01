@@ -139,7 +139,8 @@ class DriveTests(unittest.IsolatedAsyncioTestCase):
         with zipfile.ZipFile(buffer, 'w'):
             pass
         session = Session([Response([buffer.getvalue()])])
-        with patch.object(app, 'Bot', return_value=AsyncMock()), \
+        with patch.object(app, 'BOT_TOKEN', '123456:test'), \
+                patch.object(app, 'Bot', return_value=AsyncMock()), \
                 patch.object(app, 'SessionCheckerEngine'), \
                 patch.object(app, 'BOT_API_URL', ''):
             _, dispatcher = app.create_bot_app()

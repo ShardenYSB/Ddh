@@ -35,11 +35,15 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_account_is_valid(self):
         client = AsyncMock()
         client.get_me.return_value = SimpleNamespace(id=1, phone=None, username=None, first_name='Test')
-        client.return_value = SimpleNamespace(authorizations=[])
+        client.side_effect = [SimpleNamespace(authorizations=[]),
+                              SimpleNamespace(gifts=[], next_offset=None),
+                              SimpleNamespace(config=app.JsonObject(value=[]))]
         with patch.object(app.Path, 'is_file', return_value=True), patch.object(app, 'TelegramClient', return_value=client):
             result = await app.SessionCheckerEngine().check_single_session('test.session')
         self.assertTrue(result['is_valid'])
         self.assertEqual(result['status'], 'Active / Valid')
+        self.assertEqual(result['gifts_count'], 0)
+        self.assertIsNone(result['gifts_error'])
 
     async def test_cli_cleans_extracted_files_on_failure(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -10,7 +10,8 @@ import app
 class LargeFileTests(unittest.IsolatedAsyncioTestCase):
     def make_app(self, url):
         bot = AsyncMock()
-        with patch.object(app, 'BOT_API_URL', url), \
+        with patch.object(app, 'BOT_TOKEN', '123456:test'), \
+                patch.object(app, 'BOT_API_URL', url), \
                 patch.object(app, 'Bot', return_value=bot), \
                 patch.object(app, 'SessionCheckerEngine'):
             _, dispatcher = app.create_bot_app()
