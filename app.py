@@ -30,7 +30,7 @@ logger = logging.getLogger("SessionChecker")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8697905230:AAF5zYNZLwvhDBnpDKXFjB7FhQfuD1d434k")
 DEFAULT_API_ID = int(os.getenv("API_ID", "34910343"))
 DEFAULT_API_HASH = os.getenv("API_HASH", "d20860d195501ba0993b794f952b1ef1")
-MAX_SESSIONS_PER_BATCH = 1000
+MAX_SESSIONS_PER_BATCH = 50_000
 CONCURRENCY_LIMIT = 8
 REQUEST_TIMEOUT_SECONDS = 25
 DISCONNECT_TIMEOUT_SECONDS = 5
@@ -418,7 +418,8 @@ def create_bot_app():
             "Отправьте мне <code>.session</code> файл или <code>.zip</code> архив!\n"
             + ("📦 Максимальный размер файла: 300 МБ." if BOT_API_URL else
                "📦 Максимальный размер вложения: 20 МБ.")
-            + "\n🔗 Или отправьте публичную ссылку Google Диска на .zip/.session до 300 МБ.",
+            + "\n🔗 Или отправьте публичную ссылку Google Диска на .zip/.session до 300 МБ."
+            + f"\n📂 За один запуск проверяю до {MAX_SESSIONS_PER_BATCH} сессий.",
             parse_mode="HTML"
         )
 
