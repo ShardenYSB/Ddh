@@ -98,7 +98,8 @@ class SortingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bot_sends_inactive_and_frozen_archives(self):
         inactive = await self.check_account([authorization(current=True), authorization(8)])
-        frozen = dict(inactive, is_frozen=True, status='Frozen')
+        frozen = dict(inactive, is_frozen=True, status='Frozen',
+                      gifts_count=1, regular_gifts_count=0, nft_gifts_count=1)
         bot = AsyncMock()
 
         async def download(document, destination, timeout):
@@ -123,10 +124,39 @@ class SortingTests(unittest.IsolatedAsyncioTestCase):
         message.reply_document.side_effect = receive
         with patch.object(app, 'pd', None):
             await dispatcher.message.handlers[1].callback(message)
-        self.assertEqual(sent, {'inactive_7_days.zip': [b'one'], 'frozen_sessions.zip': [b'two']})
+        self.assertEqual(sent, {'inactive_7_days.zip': [b'one'],
+                                'frozen_sessions.zip': [b'two'], 'nft_sessions.zip': [b'two']})
         summary = message.reply.return_value.edit_text.await_args.args[0]
         self.assertIn('Замороженных: <b>1</b>', summary)
         self.assertIn('неактивны >7 дней: <b>1</b>', summary)
+        self.assertIn('Сессий в дополнительном NFT-архиве: <b>1</b>', summary)
+
+    def test_nft_archive_includes_only_confirmed_nfts_and_keeps_main_categories(self):
+        results = [
+            dict(is_valid=True, total_sessions_count=1, nft_gifts_count=1),
+            dict(is_valid=True, total_sessions_count=2, nft_gifts_count=2, inactive_7_days=True),
+            dict(is_valid=True, is_frozen=True, nft_gifts_count=1),
+            dict(is_valid=True, total_sessions_count=1, nft_gifts_count=0, regular_gifts_count=3),
+            dict(is_valid=True, total_sessions_count=1, nft_gifts_count=None, gifts_error='timeout'),
+            dict(is_valid=False, nft_gifts_count=1),
+            dict(is_valid=True, total_sessions_count=1),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = []
+            for index in range(len(results)):
+                path = root / f'{index}.session'
+                path.write_bytes(str(index).encode())
+                files.append(str(path))
+            archives = app.create_session_archives(results, files, root)
+            contents = {}
+            for category, path, count in archives:
+                with zipfile.ZipFile(path) as archive:
+                    contents[category] = [archive.read(name) for name in archive.namelist()]
+            self.assertEqual(contents['nft_sessions'], [b'0', b'1', b'2'])
+            self.assertEqual(contents['single_sessions'], [b'0', b'3', b'4', b'6'])
+            self.assertEqual(contents['inactive_7_days'], [b'1'])
+            self.assertEqual(contents['frozen_sessions'], [b'2'])
 
     def test_archives_are_disjoint_and_preserve_duplicate_filenames(self):
         results = [

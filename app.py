@@ -342,6 +342,7 @@ ARCHIVE_LABELS = {
     "multi_sessions": "⚠️ Сессии с несколькими подключениями",
     "inactive_7_days": "🕒 Другие устройства неактивны больше 7 дней",
     "frozen_sessions": "❄️ Замороженные аккаунты",
+    "nft_sessions": "💎 Сессии аккаунтов с NFT-подарками (дополнительный архив)",
 }
 
 
@@ -358,9 +359,14 @@ def session_category(result):
 def create_session_archives(results, session_files, output_dir):
     groups = {key: [] for key in ARCHIVE_LABELS}
     for index, (result, filename) in enumerate(zip(results, session_files), start=1):
+        source = Path(filename)
+        if not source.exists():
+            continue
         category = session_category(result)
-        if category and Path(filename).exists():
-            groups[category].append((index, Path(filename)))
+        if category:
+            groups[category].append((index, source))
+        if result["is_valid"] and (result.get("nft_gifts_count") or 0) > 0:
+            groups["nft_sessions"].append((index, source))
     archives = []
     for category, files in groups.items():
         if not files:
@@ -604,7 +610,8 @@ def create_bot_app():
             "3. Показывать активность каждой сессии (устройство, IP, время в сети).\n"
             "4. Разделять и присылать архивы: чистые (1 сессия) и подозрительные (>1 сессии).\n"
             "5. Проверять обычные и коллекционные NFT-подарки Telegram (только чтение).\n"
-            "6. Отдельные ZIP: неактивные другие устройства (>7 дней) и замороженные аккаунты.\n\n"
+            "6. Отдельные ZIP: неактивные другие устройства (>7 дней) и замороженные аккаунты.\n"
+            "7. Дополнительный nft_sessions.zip — аккаунты с NFT-подарками.\n\n"
             "Отправьте мне <code>.session</code> файл или <code>.zip</code> архив!\n"
             + ("📦 Максимальный размер файла: 300 МБ." if BOT_API_URL else
                "📦 Максимальный размер вложения: 20 МБ.")
@@ -723,6 +730,7 @@ def create_bot_app():
                     f"Заморозка не проверена: <b>{sum(r.get('is_frozen') is None for r in results)}</b>\n"
                     f"🎁 Обычных подарков: <b>{regular_gifts}</b>\n"
                     f"💎 Коллекционных NFT-подарков: <b>{nft_gifts}</b>\n"
+                    f"📦 Сессий в дополнительном NFT-архиве: <b>{counts.get('nft_sessions', 0)}</b>\n"
                     f"Подарки проверены у <b>{gifts_checked}/{valid_count}</b> валидных файлов сессий.\n"
                     "Если один аккаунт загружен несколько раз, его подарки учитываются повторно."
                 )
