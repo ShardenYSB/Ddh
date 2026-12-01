@@ -32,6 +32,10 @@ CONCURRENCY_LIMIT = 8
 REQUEST_TIMEOUT_SECONDS = 25
 DISCONNECT_TIMEOUT_SECONDS = 5
 PROGRESS_TIMEOUT_SECONDS = 5
+BOT_API_URL = os.getenv("BOT_API_URL", "").rstrip("/")
+MAX_FILE_SIZE = 300 * 1024 * 1024
+CLOUD_MAX_FILE_SIZE = 20 * 1024 * 1024
+FILE_TRANSFER_TIMEOUT_SECONDS = 1800
 
 # ----------------- ПРОВЕРКА БИБЛИОТЕК -----------------
 try:
@@ -58,6 +62,8 @@ try:
     from aiogram import Bot, Dispatcher, types, F
     from aiogram.filters import CommandStart
     from aiogram.types import FSInputFile
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
 except ImportError:
     Bot, Dispatcher, types, F = None, None, None, None
 
@@ -301,7 +307,10 @@ def create_bot_app():
 
     if not BOT_TOKEN:
         raise RuntimeError("Укажите BOT_TOKEN в переменных окружения")
-    bot = Bot(token=BOT_TOKEN)
+    session_options = {"timeout": FILE_TRANSFER_TIMEOUT_SECONDS}
+    if BOT_API_URL:
+        session_options["api"] = TelegramAPIServer.from_base(BOT_API_URL, is_local=True)
+    bot = Bot(token=BOT_TOKEN, session=AiohttpSession(**session_options))
     dp = Dispatcher()
     engine = SessionCheckerEngine()
 
@@ -314,7 +323,9 @@ def create_bot_app():
             "2. Показывать общее количество сессий на аккаунте.\n"
             "3. Показывать активность каждой сессии (устройство, IP, время в сети).\n"
             "4. Разделять и присылать архивы: чистые (1 сессия) и подозрительные (>1 сессии).\n\n"
-            "Отправьте мне <code>.session</code> файл или <code>.zip</code> архив!",
+            "Отправьте мне <code>.session</code> файл или <code>.zip</code> архив!\n"
+            + ("📦 Максимальный размер файла: 300 МБ." if BOT_API_URL else
+               "📦 Максимальный размер файла: 20 МБ (для 300 МБ нужен локальный Bot API)."),
             parse_mode="HTML"
         )
 
@@ -326,12 +337,28 @@ def create_bot_app():
             await message.reply("❌ Пожалуйста, отправьте файл с расширением <code>.session</code> или <code>.zip</code> архив.", parse_mode="HTML")
             return
 
+        if doc.file_size is None:
+            await message.reply("❌ Не удалось определить размер файла. Отправьте его повторно.")
+            return
+        if doc.file_size > MAX_FILE_SIZE:
+            await message.reply("❌ Файл слишком большой. Максимальный размер: 300 МБ.")
+            return
+        if not BOT_API_URL and doc.file_size > CLOUD_MAX_FILE_SIZE:
+            await message.reply(
+                "❌ Облачный Telegram Bot API скачивает файлы только до 20 МБ. "
+                "Для файлов до 300 МБ администратору нужно настроить локальный Bot API (BOT_API_URL)."
+            )
+            return
+
         status_msg = await message.reply("⏳ Загружаю файл...")
         work_dir = Path(tempfile.mkdtemp(prefix="session_checker_"))
 
         try:
             download_path = work_dir / file_name
-            await bot.download(doc, destination=download_path)
+            await bot.download(doc, destination=download_path, timeout=FILE_TRANSFER_TIMEOUT_SECONDS)
+            if download_path.stat().st_size > MAX_FILE_SIZE:
+                await status_msg.edit_text("❌ Файл слишком большой. Максимальный размер: 300 МБ.")
+                return
 
             if file_name.endswith(".zip"):
                 with zipfile.ZipFile(download_path, 'r') as z:
